@@ -534,3 +534,110 @@ def test_diffuse_mosaicity_streak_pedestal_does_not_inflate_r_psf() -> None:
     assert rep.psf_radius <= 1
     assert rep.s2_factor > 0.82
     assert rep.g_gamma == pytest.approx(1.0, abs=0.14)
+
+
+def test_bright_pad_zero_lag_origin_consistency_and_is_photon_counting_like() -> None:
+    """Bright weak-PSF PAD ROIs with quadratic off-diagonal diffuse curvature (mimicking 9ehi/9cdw)
+    must not extrapolate spurious negative pedestal shifts + compensating fake readout variance psi,
+    while genuine shifted-pedestal CCDs remain calibrated and scale-equivariant.
+    """
+    from tsaad.covariance import _calibrate_pedestal_offset
+
+    with pytest.raises(ValueError, match="max_pedestal must be finite"):
+        estimate_detector_statistics(np.ones((8, 16, 16)), max_pedestal=float("nan"))
+
+    # 1. Direct regression on exact 9ehi-like binned covariance statistics:
+    #    mu in [200, 560] ADU (CV > 0.32), lag-0 passes straight through (0, 0) with g0 = 1.0,
+    #    while ring-1 tangent has weak slope s1 = 0.16 and negative intercept i1 = -0.16 * 161.
+    L = 4
+    k = 2 * L + 1
+    mu_bins = np.linspace(160.0, 560.0, 12, dtype=np.float64)
+    counts = np.full(12, 25_000.0, dtype=np.float64)
+    cov_bins = np.zeros((12, k, k), dtype=np.float64)
+    cov_bins[:, L, L] = 1.0 * mu_bins
+    # Populate 4 cardinal ring-1 lags so sum(ring1) = 0.16 * (mu_bins - 161.0)
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        cov_bins[:, L + dy, L + dx] = 0.04 * (mu_bins - 161.0)
+
+    cfg = CovarianceConfig()
+    for scale in (1.0, 0.05, 25.0):
+        shifted_mu, dp0 = _calibrate_pedestal_offset(
+            bin_means=(scale * mu_bins).copy(),
+            bin_counts_use=counts,
+            bin_cov_use=(scale * scale) * cov_bins,
+            L=L,
+            q_scale=scale * 1.0,
+            has_zero_noise_floor=False,
+            auto_calibrate_pedestal=True,
+            cfg=cfg,
+            is_nonneg_integer=(scale == 1.0),
+        )
+        assert dp0 == 0.0
+        np.testing.assert_allclose(shifted_mu, scale * mu_bins)
+
+    # 2. Genuine CCD pedestal shift where BOTH lag-0 and ring-1 share shifted origin mu_0 = 50 ADU:
+    cov_ccd = np.zeros((12, k, k), dtype=np.float64)
+    cov_ccd[:, L, L] = 0.65 * (mu_bins - 50.0) + 2.0
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        cov_ccd[:, L + dy, L + dx] = 0.28 * (mu_bins - 50.0)
+
+    _, dp0_ccd = _calibrate_pedestal_offset(
+        bin_means=mu_bins.copy(),
+        bin_counts_use=counts,
+        bin_cov_use=cov_ccd,
+        L=L,
+        q_scale=1.0,
+        has_zero_noise_floor=False,
+        auto_calibrate_pedestal=True,
+        cfg=cfg,
+    )
+    assert dp0_ccd == pytest.approx(-50.0, abs=1e-6)
+
+    # Physical floor min_delta_p0 = pedestal(0) - max_pedestal(8) = -8 clamps spurious deep shifts
+    _, dp0_clamped = _calibrate_pedestal_offset(
+        bin_means=mu_bins.copy(),
+        bin_counts_use=counts,
+        bin_cov_use=cov_ccd,
+        L=L,
+        q_scale=1.0,
+        has_zero_noise_floor=False,
+        auto_calibrate_pedestal=True,
+        cfg=cfg,
+        min_delta_p0=-8.0,
+    )
+    assert dp0_clamped == pytest.approx(-8.0, abs=1e-6)
+
+    # 3. End-to-end slight-charge-sharing PAD (`fallback_g_one`, r_PSF=1, S_2 ~ 0.86, psi ~ 0)
+    #    is recognized by `DetectorStatsReport.is_photon_counting_like`, whereas CCD is False.
+    psf_pad = np.array(
+        [[0.0, 0.02, 0.0], [0.02, 0.92, 0.02], [0.0, 0.02, 0.0]], dtype=np.float64
+    )
+    det_pad = DetectorConfig(
+        name="charge_sharing_pad",
+        gain=1.0,
+        cascade_factor=1.08,
+        pixel_factor=0.0,
+        pedestal=0.0,
+        psf_kernel=psf_pad,
+        psf_mode="discrete_cluster",
+        quantize=True,
+    )
+    scene_bright = SceneConfig(
+        n_frames=32,
+        height=80,
+        width=80,
+        bg_min_quanta=25.0,
+        bg_max_quanta=140.0,
+        include_sparse_corner=False,
+        n_bragg_spots=15,
+    )
+    sim_pad = simulate_rotation_scan(det_pad, scene_bright, seed=919)
+    rep_pad = estimate_detector_statistics(sim_pad.images, pedestal=0.0, max_lag=4, max_pedestal=5.0)
+    assert rep_pad.covariance.estimated_pedestal_offset == 0.0
+    assert rep_pad.psi < 0.35
+    assert rep_pad.is_photon_counting_like is True
+
+    det_ccd = DetectorConfig.pt_ccd_waterman_evans(pedestal=40.0, psf_radius=3)
+    sim_ccd = simulate_rotation_scan(det_ccd, SceneConfig(n_frames=24, height=72, width=72), seed=920)
+    rep_ccd = estimate_detector_statistics(sim_ccd.images, pedestal=40.0, max_lag=4)
+    assert rep_ccd.is_photon_counting_like is False

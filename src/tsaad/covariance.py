@@ -517,6 +517,9 @@ def _calibrate_pedestal_offset(
     has_zero_noise_floor: bool,
     auto_calibrate_pedestal: bool,
     cfg: CovarianceConfig,
+    *,
+    is_nonneg_integer: bool = False,
+    min_delta_p0: float | None = None,
 ) -> tuple[np.ndarray, float]:
     """Estimate off-diagonal ring-1 additive pedestal offset delta_p0 and optionally shift bin_means."""
     if (
@@ -552,6 +555,30 @@ def _calibrate_pedestal_offset(
         delta_p0 = float(
             np.clip(i1 / s1, -0.98 * float(np.min(bin_means)), 50.0 * q_scale)
         )
+        if delta_p0 < 0.0:
+            # 1. Zero-lag origin self-consistency guard: on bright weak-PSF ROIs (e.g. central
+            # PAD tiles with slight diffuse background curvature C_ring1(mu) ~ beta * mu^2),
+            # the linear tangent has s1 > 0 and i1 < 0 even when unshifted lag-0 C_0(mu) passes
+            # directly through (0, 0). Reject negative shifts that would only invent fake psi.
+            c0_bins = bin_cov_use[:, L, L]
+            g0_raw, i0_raw, _, i0_raw_se, _ = _irls_linear_fit(
+                bin_means,
+                c0_bins,
+                bin_counts_use,
+                n_iter=cfg.irls_max_iter,
+                clamp_nonnegative_intercept=False,
+            )
+            if g0_raw > 0.0 and s1 < 0.45 * g0_raw:
+                origin_tol = max(2.5 * i0_raw_se, 0.15 * g0_raw * abs(delta_p0))
+                if (is_nonneg_integer and i0_raw >= -origin_tol) or abs(i0_raw) <= origin_tol:
+                    return bin_means, 0.0
+
+            # 2. Optional physical floor on delta_p0 (= pedestal - max_pedestal) from panel dark floor
+            if min_delta_p0 is not None:
+                delta_p0 = max(delta_p0, float(min_delta_p0))
+                if abs(delta_p0) <= 2.0 * q_scale:
+                    return bin_means, 0.0
+
         if float(np.min(bin_means)) + delta_p0 > 0.25 * q_scale:
             if auto_calibrate_pedestal:
                 bin_means = np.maximum(bin_means + delta_p0, 0.05 * q_scale)
@@ -569,6 +596,7 @@ def estimate_lagged_covariance(
     config: CovarianceConfig | None = None,
     *,
     _is_nonneg_integer: bool = False,
+    _min_delta_p0: float | None = None,
 ) -> CovarianceResult:
     """Accumulate lagged spatial cross-covariances across intensity bins and fit (G*gamma, psi).
 
@@ -631,6 +659,8 @@ def estimate_lagged_covariance(
             has_zero_noise_floor=has_zero_noise_floor,
             auto_calibrate_pedestal=auto_calibrate_pedestal,
             cfg=cfg,
+            is_nonneg_integer=_is_nonneg_integer,
+            min_delta_p0=_min_delta_p0,
         )
 
         # 1. Fit zero-lag variance-mean relation: C(0; mu_b) = g(0) * mu_b + psi

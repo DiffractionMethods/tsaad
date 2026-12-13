@@ -84,6 +84,30 @@ class DetectorStatsReport:
     def psf_radius(self) -> int:
         return self.covariance.psf_radius
 
+    @property
+    def is_photon_counting_like(self) -> bool:
+        """Return True when estimated noise statistics match a zero-readout-noise counting PAD.
+
+        Covers ideal unit-gain PADs (`separation_method == 'photon_counting_pad'`), sparse
+        cluster-counting PADs (e.g. Timepix 3D ED with `psi ~= 0`), and bright-ROI hybrid
+        photon-counting PADs with slight threshold charge sharing (`S_2 >= 0.72`, `psi <= 0.35`,
+        `0.65 <= G*gamma <= 1.50`) where `(G, gamma)` cannot be uniquely decoupled without a
+        sparse corner (`separation_method == 'fallback_g_one'`).
+        """
+        if abs(float(self.covariance.estimated_pedestal_offset)) > 1.0:
+            return False
+        method = self.separation.separation_method
+        if method == "photon_counting_pad":
+            return True
+        if method == "sparse_cluster_multiplicity":
+            g_ref = max(float(self.gain), 1.0)
+            return bool(float(self.psi) <= 0.10 * (g_ref * g_ref))
+        return bool(
+            0.65 <= float(self.g_gamma) <= 1.50
+            and float(self.s2_factor) >= 0.72
+            and float(self.psi) <= 0.35
+        )
+
 
 def compute_quality_diagnostics(
     masking: MaskingResult,
@@ -199,6 +223,7 @@ def estimate_detector_statistics(
     external_dynamic_bad_mask: np.ndarray | None = None,
     trusted_range: tuple[float, float] | None = None,
     auto_calibrate_pedestal: bool = True,
+    max_pedestal: float | None = None,
 ) -> DetectorStatsReport:
     """Estimate detector response statistics (G, gamma, psi) from a rotation-scan image stack.
 
@@ -230,6 +255,11 @@ def estimate_detector_statistics(
     auto_calibrate_pedestal : bool, default True
         Whether to automatically adjust intensity bin means when off-diagonal ring-1
         covariance detects a significant (>5 sigma) additive pedestal offset.
+    max_pedestal : float, optional
+        Optional physical upper bound on the true baseline pedestal in raw ADU (e.g. derived
+        from dark outer-panel blocks when `images` is a bright central sub-panel ROI). When
+        provided, prevents off-diagonal pedestal calibration from extrapolating an implied
+        true pedestal above `max_pedestal`.
 
     Returns
     -------
@@ -308,6 +338,12 @@ def estimate_detector_statistics(
             float(np.min(valid_vals)) >= -1e-6 and is_effectively_integer_adu(valid_vals)
         )
 
+    min_delta_p0: float | None = None
+    if max_pedestal is not None:
+        if not np.isfinite(max_pedestal):
+            raise ValueError(f"max_pedestal must be finite when provided, got {max_pedestal!r}.")
+        min_delta_p0 = float(pedestal) - float(max_pedestal)
+
     cov_res = estimate_lagged_covariance(
         trend_res,
         max_lag=max_lag,
@@ -315,6 +351,7 @@ def estimate_detector_statistics(
         auto_calibrate_pedestal=auto_calibrate_pedestal,
         config=covariance_config,
         _is_nonneg_integer=is_nonneg_int,
+        _min_delta_p0=min_delta_p0,
     )
 
     sep_res = separate_gain_and_cascade(
