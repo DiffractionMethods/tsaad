@@ -51,6 +51,7 @@ class DxtbxTileData:
     dynamic_untrusted_mask: np.ndarray | None = None  # (T, H, W) bool: per-frame overloads/masks
     format_class: str = ""  # dxtbx Format class name (e.g. 'FormatCBFMiniPilatus')
     total_frames: int = 0  # total frames in full sweep before sub-window slicing
+    panel_max_pedestal_adu: float | None = None  # max true pedestal from full-panel dark blocks
 
     @property
     def dials_dispersion_gain_mean(self) -> float | None:
@@ -143,6 +144,67 @@ _PREFERRED_DATA_SUBDIRS: frozenset[str] = frozenset(
     {"data", "frames", "images", "series", "raw"}
 )
 
+_HDF5_MAGIC: bytes = b"\x89HDF\r\n\x1a\n"
+
+
+def _is_hdf5_file(path: Path) -> bool:
+    """Return True if `path` begins with the 8-byte HDF5 superblock signature."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(8) == _HDF5_MAGIC
+    except OSError:
+        return False
+
+
+def _estimate_panel_max_pedestal_adu(
+    raw_panel0: np.ndarray,
+    static_panel_untrusted: np.ndarray | None,
+    trusted_range: tuple[float, float],
+    nominal_pedestal: float,
+) -> float | None:
+    """Upper-bound the physical baseline pedestal from valid 16x16 dark blocks on frame 0."""
+    p0 = np.asarray(raw_panel0, dtype=np.float64)
+    if p0.ndim != 2:
+        return None
+    min_tr, max_tr = float(trusted_range[0]), float(trusted_range[1])
+    valid = np.isfinite(p0) & (p0 >= min_tr) & (p0 <= max_tr)
+    if static_panel_untrusted is not None and static_panel_untrusted.shape == p0.shape:
+        valid &= ~static_panel_untrusted
+    if int(np.count_nonzero(valid)) < 64:
+        return None
+
+    ny, nx = p0.shape
+    bh = min(16, ny)
+    bw = min(16, nx)
+    nb_y = ny // bh
+    nb_x = nx // bw
+    if nb_y < 1 or nb_x < 1:
+        return None
+
+    sub_p = p0[: nb_y * bh, : nb_x * bw].reshape(nb_y, bh, nb_x, bw).transpose(0, 2, 1, 3)
+    sub_v = valid[: nb_y * bh, : nb_x * bw].reshape(nb_y, bh, nb_x, bw).transpose(0, 2, 1, 3)
+    cnt = np.sum(sub_v, axis=(2, 3))
+    good_blocks = cnt >= max(16, int(0.75 * bh * bw))
+    if not np.any(good_blocks):
+        return None
+
+    sums = np.sum(np.where(sub_v, sub_p, 0.0), axis=(2, 3))
+    b_means = sums[good_blocks] / cnt[good_blocks]
+    low_block_mean = float(np.percentile(b_means, 1.0))
+
+    q_cut = float(np.percentile(b_means, max(10.0, 100.0 / max(b_means.size, 1))))
+    dark_sel = good_blocks & ((sums / np.maximum(cnt, 1)) <= q_cut)
+    dark_vals = sub_p[dark_sel][sub_v[dark_sel]]
+    if dark_vals.size >= 16:
+        med_d = float(np.median(dark_vals))
+        sigma_px = max(1.4826 * float(np.median(np.abs(dark_vals - med_d))), 1.0)
+    else:
+        sigma_px = 1.0
+
+    min_cnt = float(np.min(cnt[good_blocks]))
+    upper = low_block_mean + 4.0 * sigma_px / np.sqrt(max(min_cnt, 1.0)) + 1.0
+    return float(max(nominal_pedestal, upper))
+
 
 def _list_candidate_image_files(directory: Path) -> list[Path]:
     """Return candidate diffraction image/master files directly inside `directory`."""
@@ -153,6 +215,7 @@ def _list_candidate_image_files(directory: Path) -> list[Path]:
         and not f.name.startswith(".")
         and f.suffix.lower() not in _NON_IMAGE_EXTS
         and not _XDS_TABLE_CBF_RE.match(f.name)
+        and (f.suffix.lower() != ".nxs" or _is_hdf5_file(f))
     ]
     if not candidates:
         return []
@@ -928,6 +991,12 @@ def extract_dxtbx_tile(
             )
 
     th, tw = y1 - y0, x1 - x0
+    panel_max_pedestal = _estimate_panel_max_pedestal_adu(
+        raw_panel0=panel0_raw,
+        static_panel_untrusted=static_panel_untrusted,
+        trusted_range=(min_trusted, max_trusted),
+        nominal_pedestal=effective_pedestal_init,
+    )
     images = np.empty((indices.size, th, tw), dtype=np.float64)
     images[0] = panel0_raw[y0:y1, x0:x1].astype(np.float64, copy=False)
     del panel0_raw
@@ -1026,6 +1095,11 @@ def extract_dxtbx_tile(
         dynamic_untrusted_mask=dynamic_untrusted,
         format_class=fmt_name,
         total_frames=int(total_sweep_frames),
+        panel_max_pedestal_adu=(
+            float(max(panel_max_pedestal, effective_pedestal))
+            if panel_max_pedestal is not None
+            else None
+        ),
     )
 
 
@@ -1044,6 +1118,7 @@ def estimate_from_dxtbx(
     masking_config: MaskingConfig | None = None,
     compute_dials_gain: bool = True,
     auto_select_roi: bool = True,
+    max_pedestal: float | None = None,
 ) -> tuple[DetectorStatsReport, DxtbxTileData]:
     """Extract a 3D tile from a dxtbx dataset and estimate `(G, gamma, psi, alpha(u))`.
 
@@ -1067,6 +1142,11 @@ def estimate_from_dxtbx(
         auto_select_roi=auto_select_roi,
     )
     use_pedestal = tile.detector_pedestal if pedestal is None else float(pedestal)
+    use_max_pedestal = (
+        max(use_pedestal, tile.panel_max_pedestal_adu)
+        if (max_pedestal is None and tile.panel_max_pedestal_adu is not None)
+        else max_pedestal
+    )
 
     if np.any(tile.static_untrusted_mask):
         images_clean = tile.images.copy()
@@ -1084,5 +1164,6 @@ def estimate_from_dxtbx(
         external_static_bad_mask=tile.static_untrusted_mask,
         external_dynamic_bad_mask=tile.dynamic_untrusted_mask,
         trusted_range=tile.trusted_range,
+        max_pedestal=use_max_pedestal,
     )
     return report, tile

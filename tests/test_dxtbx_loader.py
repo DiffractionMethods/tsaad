@@ -20,6 +20,7 @@ from tsaad.dxtbx_loader import (
     _list_candidate_image_files,
     _needs_legacy_bruker_format100_workaround,
     _read_bruker_format100_panel,
+    _resolve_image_directory,
     load_imageset,
 )
 
@@ -621,3 +622,89 @@ def test_auto_select_roi_prefers_spatial_gradient_over_flat_plateau() -> None:
     # Inner primary box (672:852, 672:852) has r in [102, 356] (almost completely flat);
     # selected ROI must sample the outer slope with substantial true background dynamic range.
     assert float(np.percentile(true_sub, 90) - np.percentile(true_sub, 10)) > 3.5
+
+
+def test_non_hdf5_nxs_xml_ignored_while_valid_hdf5_nxs_selected(tmp_path: Path) -> None:
+    """Non-HDF5 `.nxs` files (e.g. NoMachine XML `_b20_1.nxs` in 8oic) must not shadow
+    `*_master.h5` or image series, while genuine HDF5 `.nxs` master files remain primary.
+    """
+    # 1. Directory with NoMachine XML `_b20_1.nxs` + `b20_1_master.h5` + `b20_1_data_000001.h5`
+    d1 = tmp_path / "8oic_like"
+    d1.mkdir()
+    (d1 / "_b20_1.nxs").write_text('<!DOCTYPE NXClientSettings>\n<NXClientSettings version="1.5"/>\n')
+    (d1 / "b20_1_master.h5").write_bytes(b"\x89HDF\r\n\x1a\nmaster_payload")
+    (d1 / "b20_1_data_000001.h5").write_bytes(b"\x89HDF\r\n\x1a\ndata_payload")
+
+    cands1 = _list_candidate_image_files(d1)
+    assert [f.name for f in cands1] == ["b20_1_master.h5"]
+
+    # 2. Stray non-HDF5 `.nxs` at root_dir must not block BFS descent into `root_dir/data/`
+    d2 = tmp_path / "nested_with_stray_nxs"
+    (d2 / "data").mkdir(parents=True)
+    (d2 / "session.nxs").write_text("<NXClientSettings/>\n")
+    for idx in range(1, 6):
+        (d2 / "data" / f"shot_{idx:04d}.cbf").write_bytes(b"cbf_stub")
+
+    resolved_dir, cands2 = _resolve_image_directory(d2)
+    assert resolved_dir == d2 / "data"
+    assert len(cands2) == 5
+
+    # 3. Genuine HDF5 `.nxs` file (with 8-byte HDF5 superblock magic) takes priority over data `.h5`
+    d3 = tmp_path / "valid_nexus"
+    d3.mkdir()
+    (d3 / "scan.nxs").write_bytes(b"\x89HDF\r\n\x1a\nnexus_master")
+    (d3 / "scan_000001.h5").write_bytes(b"\x89HDF\r\n\x1a\ndata_chunk")
+
+    cands3 = _list_candidate_image_files(d3)
+    assert [f.name for f in cands3] == ["scan.nxs"]
+
+
+def test_panel_max_pedestal_adu_from_full_panel_dark_corners() -> None:
+    """Extracting a bright central ROI records `panel_max_pedestal_adu` from the full panel's
+    low-background outer blocks so `estimate_from_dxtbx` bounds the true baseline pedestal.
+    """
+    pytest.importorskip("dxtbx")
+    from dxtbx.imageset import ImageSet, ImageSetData, MemReader
+    from dxtbx.model import Beam, Detector, Panel
+    from scitbx.array_family import flex
+
+    rng = np.random.default_rng(808)
+    n_t, ny, nx = 16, 400, 480
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    r = np.hypot(yy - 200.0, xx - 240.0)
+    # Bright central scatter (~320 ADU) falling to ~2 ADU in outer corners (mimicking 9ehi/9cdw)
+    mu = 2.0 + 320.0 * np.exp(-((r / 150.0) ** 2))
+    imgs = rng.poisson(mu[None, :, :], size=(n_t, ny, nx)).astype(np.float64)
+
+    class _SimImage:
+        def __init__(self, arr_2d: np.ndarray) -> None:
+            self._raw = (flex.double(np.ascontiguousarray(arr_2d, dtype=np.float64)),)
+
+        def get_raw_data(self):
+            return self._raw
+
+    iset_data = ImageSetData(MemReader([_SimImage(imgs[t]) for t in range(n_t)]), None)
+    detector = Detector()
+    panel = Panel()
+    panel.set_name("Panel0")
+    panel.set_image_size((nx, ny))
+    panel.set_pixel_size((0.1, 0.1))
+    panel.set_trusted_range((0.0, 65535.0))
+    panel.set_pedestal(0.0)
+    detector.add_panel(panel)
+    beam = Beam((0.0, 0.0, -1.0), 1.0)
+    for t in range(n_t):
+        iset_data.set_detector(detector, t)
+        iset_data.set_beam(beam, t)
+
+    rep, tile = estimate_from_dxtbx(
+        ImageSet(iset_data),
+        bbox_yx=(120, 280, 160, 320),
+        max_frames=16,
+        compute_dials_gain=False,
+    )
+    assert tile.panel_max_pedestal_adu is not None
+    assert tile.panel_max_pedestal_adu < 15.0
+    assert float(np.min(tile.images)) > 60.0
+    assert rep.covariance.estimated_pedestal_offset == 0.0
+    assert rep.is_photon_counting_like is True
